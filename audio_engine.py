@@ -43,6 +43,7 @@ from audio_modules.auto_ranging import AutoRanging
 from audio_modules.beat_detector import BeatDetector
 from audio_modules.syncopation import SyncopationDetector
 from audio_modules.metronome import MetronomeController
+from audio_modules.rnn_beat_tracker import BeatTracker as RnnBeatTracker
 from audio_modules.signal_frontend import SignalFrontend, SignalFrontendConfig
 from audio_modules.audio_io import AudioIOController
 from audio_modules.tempo_tracker import (
@@ -389,6 +390,17 @@ class AudioEngine:
         self._beat_dedup_fraction: float = float(getattr(config.beat, 'beat_dedup_fraction', 0.22))
         self._phase_accept_window_ms: float = float(getattr(config.beat, 'phase_accept_window_ms', 85.0))
         self._phase_accept_low_conf_mult: float = float(getattr(config.beat, 'phase_accept_low_conf_mult', 2.0))
+        # madmom's online RNN beat tracker (numpy port). When available it drives the metronome
+        # (beats, tempo, phase) instead of the ACF/PLL estimate; downbeats and the rest stay as they are.
+        self._rnn_tracker = None
+        self._rnn_beat = False
+        self._rnn_last_beat = 0.0
+        self._rnn_ibis: deque = deque(maxlen=8)
+        if getattr(config.beat, 'rnn_beat_tracker', True):
+            try:
+                self._rnn_tracker = RnnBeatTracker(sample_rate=int(config.audio.sample_rate))
+            except Exception as exc:
+                log_event("WARN", "AudioEngine", "RNN beat tracker unavailable, using ACF metronome", error=str(exc))
         self._last_accepted_raw_onset_time: float = 0.0
         self._octave_target_bias_confidence_max: float = float(getattr(config.beat, 'octave_target_bias_confidence_max', 0.35))
         self._aggressive_tempo_snap_enabled: bool = bool(getattr(config.beat, 'aggressive_tempo_snap_enabled', False))
@@ -704,6 +716,20 @@ class AudioEngine:
     def stop(self) -> None:
         self._audio_io_ctrl().stop()
     
+    def _push_rnn_tracker(self, mono: np.ndarray) -> None:
+        sr = int(self.config.audio.sample_rate)
+        if self._rnn_tracker.sr_in != sr:
+            self._rnn_tracker = RnnBeatTracker(sample_rate=sr, model=self._rnn_tracker.m)
+            self._rnn_ibis.clear()
+            self._rnn_last_beat = 0.0
+        beats = self._rnn_tracker.push(mono)
+        self._rnn_beat = bool(beats)
+        for t in beats:
+            ibi = t - self._rnn_last_beat
+            if self._rnn_last_beat > 0 and 60.0 / 200.0 <= ibi <= 60.0 / 55.0:
+                self._rnn_ibis.append(ibi)
+            self._rnn_last_beat = t
+
     def _audio_callback_pyaudio(self, in_data, frame_count, time_info, status):
         """PyAudio callback - process incoming audio data"""
         if not self.running:
@@ -734,6 +760,8 @@ class AudioEngine:
         # simple fixed dBFS thresholds instead of complex adaptive logic.
         raw_rms = float(np.sqrt(np.mean(mono ** 2)))
         raw_rms_db = rms_to_dbfs(raw_rms)
+        if self._rnn_tracker is not None:
+            self._push_rnn_tracker(mono)
         
         # Apply Butterworth bandpass filter for beat detection (if available)
         if callable(sosfilt) and self._butter_sos is not None and self._butter_zi is not None:

@@ -23,6 +23,7 @@ a = Analysis(
         ('learned_profile_slots.json', '.'),
         *LEARNING_DATA_FILES,
         ('datasets/rule_fit.json', 'datasets'),
+        ('audio_modules/models', 'audio_modules/models'),  # RNN beat tracker weights
         *IMAGEIO_FFMPEG_DATA,
     ],
     hiddenimports=[

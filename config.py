@@ -70,6 +70,7 @@ class BeatDetectionConfig:
     metronome_pll_window: float = 0.35          
     metronome_pll_base_gain: float = 0.25       
     metronome_pll_conf_gain: float = 0.18       
+    rnn_beat_tracker: bool = True               # metronome driven by madmom's RNN beat tracker (False = ACF metronome)
     tempo_fusion_min_acf_weight: float = 0.15   
     tempo_fusion_max_acf_weight: float = 0.82   
     beat_dedup_fraction: float = 0.20            
