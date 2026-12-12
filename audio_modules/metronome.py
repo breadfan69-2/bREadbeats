@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import numpy as np
 import time
+from typing import Optional
 
 from logging_utils import log_event
 from audio_modules.tempo_tracker import (
@@ -211,72 +212,13 @@ class MetronomeController:
         eng._metronome_beat_fired = False
         eng._metronome_downbeat_fired = False
 
-        acf_conf = max(0.0, min(1.0, eng._acf_confidence))
-        onset_bpm = self.estimate_onset_bpm()
-        target_bpm = eng._tempo_tracker.update_from_acf_inputs(
-            acf_confidence=acf_conf,
-            onset_bpm=onset_bpm,
-            acf_bpm_smoothed=eng._acf_bpm_smoothed,
-            min_acf_weight=eng._tempo_fusion_min_acf_weight,
-            max_acf_weight=eng._tempo_fusion_max_acf_weight,
-        )
-
-        if target_bpm <= 0 or (acf_conf < 0.10 and onset_bpm <= 0):
-            if eng._metronome_bpm > 0:
-                if eng._metronome_conf_lost_at <= 0:
-                    eng._metronome_conf_lost_at = now
-                hold_elapsed = now - eng._metronome_conf_lost_at
-                if hold_elapsed <= eng._metronome_conf_hold_s:
-                    decay_factor = max(0.0, 1.0 - (hold_elapsed / max(0.01, eng._metronome_conf_hold_s)) * 0.15)
-                    target_bpm = eng._metronome_bpm * decay_factor
-                else:
-                    eng._metronome_bpm = 0.0
-                    eng._metronome_conf_lost_at = 0.0
-                    return
-            else:
-                eng._metronome_bpm = 0.0
-                eng._metronome_conf_lost_at = 0.0
-                return
+        if eng._rnn_tracker is not None:
+            crossings = self._rnn_metronome_step(now)
         else:
-            eng._metronome_conf_lost_at = 0.0
+            crossings = self._acf_metronome_step(now)
 
-        if eng._metronome_bpm <= 0:
-            eng._metronome_bpm = target_bpm
-            eng._metronome_last_time = now
-            eng._metronome_phase = 0.0
-            eng._metronome_beat_count = 0
-            log_event("INFO", "Metronome", "Started", bpm=f"{target_bpm:.1f}")
-            return
+        if crossings:
 
-        smoothing_conf = acf_conf if acf_conf > 0 else (0.20 if onset_bpm > 0 else 0.0)
-        aggressive_ready = (
-            eng._aggressive_tempo_snap_enabled
-            and acf_conf >= eng._aggressive_snap_confidence
-            and abs(eng.phase_error_ms) <= eng._aggressive_snap_phase_error_ms
-            and eng.consecutive_matching_downbeats >= eng._aggressive_snap_min_matches
-            and eng._metronome_bpm > 0
-        )
-        jump_ratio = abs(target_bpm - eng._metronome_bpm) / max(1e-6, eng._metronome_bpm)
-        if aggressive_ready and jump_ratio <= eng._aggressive_snap_max_bpm_jump_ratio:
-            eng._metronome_bpm = target_bpm
-        else:
-            alpha = eng._metronome_bpm_alpha_slow + (
-                eng._metronome_bpm_alpha_fast - eng._metronome_bpm_alpha_slow
-            ) * max(0.0, min(1.0, smoothing_conf))
-            eng._metronome_bpm = (1.0 - alpha) * eng._metronome_bpm + alpha * target_bpm
-
-        dt = now - eng._metronome_last_time
-        eng._metronome_last_time = now
-        if dt <= 0 or dt > 0.5:
-            return
-
-        eng._metronome_phase, crossings = eng._tempo_tracker.step_metronome_phase(
-            eng._metronome_phase,
-            eng._metronome_bpm,
-            dt,
-        )
-
-        if crossings > 0:
             eng._metronome_beat_fired = True
             eng._metronome_beat_count += 1
             bpm = eng.beats_per_measure
@@ -356,9 +298,92 @@ class MetronomeController:
                       bpm=f"{eng._metronome_bpm:.1f}",
                       acf_conf=f"{eng._acf_confidence:.2f}")
 
+    def _rnn_metronome_step(self, now: float) -> int:
+        """Metronome driven by the RNN beat tracker: its beats, tempo and phase replace the ACF/PLL estimate."""
+        eng = self.engine
+        rnn = eng._rnn_tracker
+        eng._metronome_last_time = now
+        audio_now = rnn.counter / rnn.fps
+        if rnn.silent or not eng._rnn_ibis or audio_now - eng._rnn_last_beat > 4 * max(eng._rnn_ibis):
+            eng._metronome_bpm = 0.0  # no tempo: same fallback as when the ACF metronome loses confidence
+            return 0
+        if eng._metronome_bpm <= 0:
+            log_event("INFO", "Metronome", "Started (RNN)", bpm=f"{60.0 / float(np.median(eng._rnn_ibis)):.1f}")
+        eng._metronome_bpm = 60.0 / float(np.median(eng._rnn_ibis))
+        eng._metronome_phase = rnn.phase
+        return 1 if eng._rnn_beat else 0
+
+    def _acf_metronome_step(self, now: float) -> Optional[int]:
+        eng = self.engine
+        acf_conf = max(0.0, min(1.0, eng._acf_confidence))
+        onset_bpm = self.estimate_onset_bpm()
+        target_bpm = eng._tempo_tracker.update_from_acf_inputs(
+            acf_confidence=acf_conf,
+            onset_bpm=onset_bpm,
+            acf_bpm_smoothed=eng._acf_bpm_smoothed,
+            min_acf_weight=eng._tempo_fusion_min_acf_weight,
+            max_acf_weight=eng._tempo_fusion_max_acf_weight,
+        )
+
+        if target_bpm <= 0 or (acf_conf < 0.10 and onset_bpm <= 0):
+            if eng._metronome_bpm > 0:
+                if eng._metronome_conf_lost_at <= 0:
+                    eng._metronome_conf_lost_at = now
+                hold_elapsed = now - eng._metronome_conf_lost_at
+                if hold_elapsed <= eng._metronome_conf_hold_s:
+                    decay_factor = max(0.0, 1.0 - (hold_elapsed / max(0.01, eng._metronome_conf_hold_s)) * 0.15)
+                    target_bpm = eng._metronome_bpm * decay_factor
+                else:
+                    eng._metronome_bpm = 0.0
+                    eng._metronome_conf_lost_at = 0.0
+                    return None
+            else:
+                eng._metronome_bpm = 0.0
+                eng._metronome_conf_lost_at = 0.0
+                return None
+        else:
+            eng._metronome_conf_lost_at = 0.0
+
+        if eng._metronome_bpm <= 0:
+            eng._metronome_bpm = target_bpm
+            eng._metronome_last_time = now
+            eng._metronome_phase = 0.0
+            eng._metronome_beat_count = 0
+            log_event("INFO", "Metronome", "Started", bpm=f"{target_bpm:.1f}")
+            return None
+
+        smoothing_conf = acf_conf if acf_conf > 0 else (0.20 if onset_bpm > 0 else 0.0)
+        aggressive_ready = (
+            eng._aggressive_tempo_snap_enabled
+            and acf_conf >= eng._aggressive_snap_confidence
+            and abs(eng.phase_error_ms) <= eng._aggressive_snap_phase_error_ms
+            and eng.consecutive_matching_downbeats >= eng._aggressive_snap_min_matches
+            and eng._metronome_bpm > 0
+        )
+        jump_ratio = abs(target_bpm - eng._metronome_bpm) / max(1e-6, eng._metronome_bpm)
+        if aggressive_ready and jump_ratio <= eng._aggressive_snap_max_bpm_jump_ratio:
+            eng._metronome_bpm = target_bpm
+        else:
+            alpha = eng._metronome_bpm_alpha_slow + (
+                eng._metronome_bpm_alpha_fast - eng._metronome_bpm_alpha_slow
+            ) * max(0.0, min(1.0, smoothing_conf))
+            eng._metronome_bpm = (1.0 - alpha) * eng._metronome_bpm + alpha * target_bpm
+
+        dt = now - eng._metronome_last_time
+        eng._metronome_last_time = now
+        if dt <= 0 or dt > 0.5:
+            return None
+
+        eng._metronome_phase, crossings = eng._tempo_tracker.step_metronome_phase(
+            eng._metronome_phase,
+            eng._metronome_bpm,
+            dt,
+        )
+        return crossings
+
     def nudge_metronome_phase(self, onset_strength: float) -> None:
         eng = self.engine
-        if eng._metronome_bpm <= 0:
+        if eng._metronome_bpm <= 0 or eng._rnn_tracker is not None:
             return
 
         phase_frac = eng._metronome_phase % 1.0
